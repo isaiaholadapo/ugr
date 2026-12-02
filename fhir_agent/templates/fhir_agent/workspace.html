@@ -1,0 +1,572 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FASGC – UGR Lab FHIR R4 Messaging Agent (Proof of Concept)</title>
+  <meta name="description" content="GMS Laboratory Proof of Concept for packaging R21, TP416, and TP260 prenatal trio PDF reports as HL7 FHIR R4 Message Bundles over NHS MESH to the Genomics Core Broker." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Inter:wght@400;500;600;700;900&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{% static 'fhir_agent/styles.css' %}" />
+</head>
+<body>
+  <header class="nhs-header">
+    <div class="nhs-header-inner">
+      <div class="brand-group">
+        <span class="nhs-lozenge" aria-hidden="true">NHS</span>
+        <div class="brand-titles">
+          <h1>GMS Lab FHIR R4 Messaging Agent — FASGC UGR Private Beta PoC</h1>
+          <p class="brand-subtitle">
+            Section 6 (Steps 1–2, Option 3): SHIRE / OPM &rarr; Base64 PDF + HL7 FHIR R4 <code>Bundle (type="message")</code> &rarr; MESH &rarr; Genomics Core Broker
+          </p>
+        </div>
+      </div>
+      <div class="header-actions">
+        {% if selected %}
+          <a id="nav-questions-btn" class="btn btn-header" href="/?selected={{ selected.id }}&amp;tab=questions">
+            Scoping Questions (E1–E8 / I1–I5)
+          </a>
+        {% endif %}
+        {% if docx_available %}
+          <a id="download-docx-btn" class="btn btn-header" href="{% url 'download_questions_docx' %}">
+            Download Questions (.docx)
+          </a>
+        {% endif %}
+        <a id="download-zip-btn" class="btn btn-header-solid" href="{% url 'download_project_zip' %}">
+          Download Project (.zip)
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    {% if messages %}
+      <div class="flash-list" role="status">
+        {% for message in messages %}
+          <div class="flash {{ message.tags }}">{{ message }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    <!-- Option 3 Watched Folder Telemetry & Atomic Pickup Simulator -->
+    <section class="folder-strip" aria-label="Option 3 Watched Folder Pipeline">
+      <div class="folder-strip-items">
+        <span><strong>Option 3 Watched Folder (<code>lims_dropfolder/</code>):</strong></span>
+        <span>MESH Outbox: <code>{{ folder_counts.mesh_outbox }} .fhir.json</code></span>
+        <span>MESH Return Inbox: <code>{{ folder_counts.mesh_inbox }} ACK/ERR</code></span>
+        <span>OD5 Suppressed Local: <code>{{ folder_counts.suppressed }} held</code></span>
+      </div>
+      <form class="watcher-form" method="post" action="{% url 'run_dropfolder' %}">
+        {% csrf_token %}
+        <label for="watcher-source-select" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Simulate LIMS File Drop:</label>
+        <select id="watcher-source-select" name="watcher_source" class="watcher-select">
+          <option value="OPM">OPM Export (.pdf + .meta.json)</option>
+          <option value="SHIRE">SHIRE Export (.pdf + .meta.json)</option>
+        </select>
+        <button id="run-watcher-btn" type="submit" class="btn btn-secondary btn-sm">
+          Drop File &amp; Run Folder Agent
+        </button>
+      </form>
+    </section>
+
+    <div class="workspace-grid">
+      <!-- LEFT COLUMN: LIMS Intake + Submissions Queue -->
+      <aside>
+        <section class="panel" aria-labelledby="intake-heading">
+          <div class="panel-header">
+            <h2 id="intake-heading">SHIRE / OPM Report Packaging Intake</h2>
+            <span class="badge badge-neutral">R21 &bull; TP416 &bull; TP260</span>
+          </div>
+          <div class="panel-body">
+            <p class="preset-label">1-Click Manager Demo Scenarios</p>
+            <div class="preset-grid">
+              <button type="button" id="preset-standard-r21" class="preset-btn" onclick="applyPreset('r21_final')">
+                <strong>1. Standard R21 Final</strong>
+                <span>SHIRE &rarr; Valid NHS# &rarr; UGR + NRL ACK</span>
+              </button>
+              <button type="button" id="preset-amended-tp416" class="preset-btn" onclick="applyPreset('amended')">
+                <strong>2. Amended Supersession</strong>
+                <span>OPM &rarr; Replaces prior ID (Sec 6.3)</span>
+              </button>
+              <button type="button" id="preset-od5-sensitive" class="preset-btn" onclick="applyPreset('sensitive')">
+                <strong>3. Sensitivity Hold (OD5)</strong>
+                <span>Blocked locally before MESH</span>
+              </button>
+              <button type="button" id="preset-pds-error" class="preset-btn" onclick="applyPreset('pds_err')">
+                <strong>4. PDS Failure (Sec 8.4)</strong>
+                <span>Returns MESH OperationOutcome</span>
+              </button>
+            </div>
+
+            <form id="lims-intake-form" method="post" action="{% url 'submit_report' %}" enctype="multipart/form-data">
+              {% csrf_token %}
+              <div class="form-row">
+                <div class="form-field">
+                  <label for="id-source-system">Source System</label>
+                  <select id="id-source-system" name="source_system">
+                    <option value="SHIRE">SHIRE LIMS (BWC)</option>
+                    <option value="OPM">OPM Reporting</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="id-test-code">Test Directory Code</label>
+                  <select id="id-test-code" name="test_code">
+                    <option value="R21">R21 (Transitioning)</option>
+                    <option value="TP416">TP416 (FASGC)</option>
+                    <option value="TP260">TP260 (Rapid Prenatal)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <div class="form-field">
+                  <label for="id-lab-report-id">Lab Report Identifier</label>
+                  <input id="id-lab-report-id" type="text" name="lab_report_id" value="BWC-SHIRE-R21-2026-00{{ next_seq }}" required />
+                </div>
+                <div class="form-field">
+                  <label for="id-report-status">Report Version / Status</label>
+                  <select id="id-report-status" name="report_status" onchange="toggleReplacesField()">
+                    <option value="final">final</option>
+                    <option value="preliminary">preliminary</option>
+                    <option value="amended">amended (supersedes prior)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="replaces-field-wrap" class="form-field" style="display:none;">
+                <label for="id-replaces-report">Superseded Lab Report ID (Sec 6.3 Linkage)</label>
+                <input id="id-replaces-report" type="text" name="replaces_report_id" value="" placeholder="e.g. {{ latest_accepted_id }}" />
+              </div>
+
+              <div class="form-row">
+                <div class="form-field">
+                  <label for="id-mother-nhs">Mother's NHS Number *</label>
+                  <input id="id-mother-nhs" type="text" name="mother_nhs_number" value="9434765919" required />
+                  <span class="hint">Mod-11 verified (e.g. 9434765919)</span>
+                </div>
+                <div class="form-field">
+                  <label for="id-father-nhs">Father's NHS Number (Opt)</label>
+                  <input id="id-father-nhs" type="text" name="father_nhs_number" value="9434765870" />
+                </div>
+              </div>
+
+              <div class="form-row">
+                <div class="form-field">
+                  <label for="id-fetal-id">Local Fetal ID *</label>
+                  <input id="id-fetal-id" type="text" name="fetal_id" value="RRK-FMU-2026-0{{ next_seq }}" required />
+                </div>
+                <div class="form-field">
+                  <label for="id-requesting-ods">Referrer ODS Code *</label>
+                  <input id="id-requesting-ods" type="text" name="requesting_ods" value="RRK" required />
+                </div>
+              </div>
+
+              <div class="form-row">
+                <div class="form-field">
+                  <label for="id-clinician">Requesting Clinician *</label>
+                  <input id="id-clinician" type="text" name="requesting_clinician" value="Dr. A. Patel (Fetal Medicine)" required />
+                </div>
+                <div class="form-field">
+                  <label for="id-effective-dt">Clinical Effective Date *</label>
+                  <input id="id-effective-dt" type="datetime-local" name="effective_datetime" value="{{ now_dt_local }}" required />
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label for="id-pdf-file">Trio Report PDF (Optional — auto-generates sample PDF if blank)</label>
+                <input id="id-pdf-file" type="file" name="pdf_file" accept="application/pdf,.pdf" />
+              </div>
+
+              <div class="sensitivity-box">
+                <label class="checkbox-row" for="id-sensitive-withhold">
+                  <input id="id-sensitive-withhold" type="checkbox" name="sensitive_withhold" onchange="toggleSensitivityReason()" />
+                  <span>Withhold from UGR — Sensitivity / Safeguarding Flag (Open Decision 5)</span>
+                </label>
+                <div id="sensitivity-reason-wrap" class="form-field" style="display:none;margin-top:8px;margin-bottom:0;">
+                  <label for="id-sensitivity-reason">Local IG Suppression Reason</label>
+                  <input id="id-sensitivity-reason" type="text" name="sensitivity_reason" placeholder="e.g. Safeguarding hold recorded in LIMS" />
+                </div>
+              </div>
+
+              <button id="submit-fhir-btn" type="submit" class="btn btn-primary" style="width:100%;">
+                Encode PDF, Validate FHIR R4 Bundle &amp; Push via MESH
+              </button>
+            </form>
+          </div>
+        </section>
+
+        <!-- Submissions Queue -->
+        <section class="panel" aria-labelledby="queue-heading">
+          <div class="panel-header">
+            <h2 id="queue-heading">Processed Lab Submissions ({{ submissions|length }})</h2>
+            <a id="api-json-link" href="{% url 'api_submissions' %}" target="_blank" class="btn btn-secondary btn-sm">REST JSON</a>
+          </div>
+          <ul class="queue-list">
+            {% for item in submissions %}
+              <li class="queue-item">
+                <a class="queue-link {% if selected and item.id == selected.id %}active{% endif %}"
+                   href="/?selected={{ item.id }}&amp;tab={{ active_tab }}">
+                  <div class="queue-top">
+                    <span class="queue-id">{{ item.lab_report_id }}</span>
+                    {% if item.pipeline_state == "BROKER_ACCEPTED" %}
+                      <span class="badge badge-ok">Accepted</span>
+                    {% elif item.pipeline_state == "SUPPRESSED_LOCAL" %}
+                      <span class="badge badge-warn">Withheld (OD5)</span>
+                    {% else %}
+                      <span class="badge badge-err">Exception</span>
+                    {% endif %}
+                  </div>
+                  <div class="queue-meta">
+                    <span>{{ item.source_system }} &bull; {{ item.test_code }} ({{ item.report_status }})</span>
+                    <span>NHS#: {{ item.mother_nhs_number }}</span>
+                    <span>Fetus: {{ item.fetal_id }}</span>
+                  </div>
+                </a>
+              </li>
+            {% endfor %}
+          </ul>
+        </section>
+      </aside>
+
+      <!-- RIGHT COLUMN: FHIR R4 Message, Base64 Round-Trip & MESH Inspector -->
+      <section class="panel" aria-label="FHIR Message and Pipeline Inspector">
+        {% if selected %}
+          <div class="panel-header">
+            <div>
+              <h2>Inspector: <code>{{ selected.lab_report_id }}</code> ({{ selected.source_system }} &bull; {{ selected.test_code }} &bull; {{ selected.report_status }})</h2>
+            </div>
+            <div>
+              {% if selected.pipeline_state == "BROKER_ACCEPTED" %}
+                <span class="badge badge-ok">MESH Delivered &amp; Core Broker Accepted</span>
+              {% elif selected.pipeline_state == "SUPPRESSED_LOCAL" %}
+                <span class="badge badge-warn">Suppressed Locally at Source (OD5)</span>
+              {% else %}
+                <span class="badge badge-err">{{ selected.get_pipeline_state_display }}</span>
+              {% endif %}
+            </div>
+          </div>
+
+          <!-- Encoding & FHIR Conformance Telemetry -->
+          <div class="metrics-bar">
+            <div class="metric-item">
+              <div class="metric-label">Raw Trio PDF Size</div>
+              <div class="metric-val">{{ selected.pdf_size_bytes }} B</div>
+              <div class="metric-sub">{{ selected.pdf_filename }}</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-label">Base64 Payload Size</div>
+              <div class="metric-val">
+                {% if selected.base64_size_bytes %}{{ selected.base64_size_bytes }} B{% else %}Not Emitted{% endif %}
+              </div>
+              <div class="metric-sub">
+                {% if selected.base64_size_bytes %}+{{ selected.overhead_pct }}% ({{ selected.mesh_limit_pct }}% of 100MB MESH cap){% else %}Blocked by OD5 Gate{% endif %}
+              </div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-label">Attachment SHA-1 Digest</div>
+              <div class="metric-val" style="font-size:12px;">{{ selected.pdf_sha1_b64|default:"—" }}</div>
+              <div class="metric-sub"><code>presentedForm[0].hash</code></div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-label">HL7 FHIR R4B Schema</div>
+              <div class="metric-val">
+                {% if selected.fhir_r4_valid %}
+                  <span style="color:var(--nhs-green);">VALIDATED</span>
+                {% elif selected.sensitive_withhold %}
+                  <span style="color:var(--nhs-amber);">HELD (OD5)</span>
+                {% else %}
+                  <span style="color:var(--nhs-red);">FAILED</span>
+                {% endif %}
+              </div>
+              <div class="metric-sub">Checked via <code>fhir.resources</code></div>
+            </div>
+          </div>
+
+          <!-- 5-Stage Execution Trace -->
+          <ul class="trace-list" aria-label="Pipeline Execution Trace">
+            {% for step in selected.audit_steps.all %}
+              <li class="trace-step">
+                <span class="trace-dot {{ step.status }}">{{ step.status }}</span>
+                <div>
+                  <strong>{{ step.stage_label }}:</strong> {{ step.detail }}
+                </div>
+              </li>
+            {% endfor %}
+          </ul>
+
+          <!-- Inspector Tabs -->
+          <nav class="tabs-nav" aria-label="Inspector Views">
+            <a id="tab-fhir" class="tab-link {% if active_tab == 'fhir' %}active{% endif %}"
+               href="/?selected={{ selected.id }}&amp;tab=fhir">
+              1. FHIR R4 Message Bundle (.json)
+            </a>
+            <a id="tab-roundtrip" class="tab-link {% if active_tab == 'roundtrip' %}active{% endif %}"
+               href="/?selected={{ selected.id }}&amp;tab=roundtrip">
+              2. Base64 &rarr; PDF Round-Trip Proof
+            </a>
+            <a id="tab-mesh" class="tab-link {% if active_tab == 'mesh' %}active{% endif %}"
+               href="/?selected={{ selected.id }}&amp;tab=mesh">
+              3. MESH Envelope &amp; Core Broker Outcome
+            </a>
+            <a id="tab-questions" class="tab-link {% if active_tab == 'questions' %}active{% endif %}"
+               href="/?selected={{ selected.id }}&amp;tab=questions">
+              4. Questions for NHS England &amp; LIMS
+            </a>
+          </nav>
+
+          <div class="panel-body">
+            {% if active_tab == "fhir" %}
+              {% if selected.fhir_bundle_json %}
+                <div class="tab-toolbar">
+                  <span style="font-size:12.5px;color:var(--text-secondary);">
+                    <code>Bundle (type="message")</code>: <strong>MessageHeader</strong> &rarr; <strong>DiagnosticReport</strong> (with Base64 <code>presentedForm[0].data</code>) &rarr; <strong>Patient</strong> &rarr; <strong>ServiceRequest</strong>
+                  </span>
+                  <div style="display:flex;gap:8px;">
+                    <button type="button" id="copy-fhir-btn" class="btn btn-secondary btn-sm" onclick="copyFhirPreview()">Copy Preview JSON</button>
+                    <a id="download-full-fhir-btn" class="btn btn-secondary btn-sm" href="{% url 'fhir_bundle_json' selected.id %}?download=1">
+                      Download Full FHIR Bundle (.json)
+                    </a>
+                  </div>
+                </div>
+                <pre id="fhir-json-pre" class="code-viewer">{{ display_bundle_str }}</pre>
+              {% else %}
+                <div class="flash warning">
+                  No FHIR R4 Message Bundle was generated because this report was withheld locally before packaging ({{ selected.get_pipeline_state_display }}).
+                </div>
+              {% endif %}
+
+            {% elif active_tab == "roundtrip" %}
+              {% if roundtrip_check and roundtrip_check.verified %}
+                <div class="verify-banner">
+                  <div>
+                    <strong>Byte-for-Byte Round-Trip Integrity Verified:</strong>
+                    Extracted <code>DiagnosticReport.presentedForm[0].data</code> from the stored FHIR JSON, Base64-decoded
+                    <strong>{{ roundtrip_check.actual_size }} bytes</strong>, verified <code>%PDF-</code> header, and matched SHA-1
+                    <code>{{ roundtrip_check.actual_hash }}</code>.
+                  </div>
+                  <a id="download-decoded-pdf-btn" class="btn btn-secondary btn-sm" href="{% url 'decoded_pdf_roundtrip' selected.id %}?download=1">
+                    Download Decoded PDF
+                  </a>
+                </div>
+                <embed class="pdf-frame" src="{% url 'decoded_pdf_roundtrip' selected.id %}" type="application/pdf" />
+              {% else %}
+                <div class="flash warning">
+                  Round-trip PDF decoding is unavailable for withheld/unpackaged submissions because no outbound FHIR payload was created.
+                </div>
+              {% endif %}
+
+            {% elif active_tab == "mesh" %}
+              {% if selected.mesh_headers_json %}
+                <div style="margin-bottom:14px;">
+                  <div class="tab-toolbar">
+                    <strong style="font-size:13px;color:var(--nhs-dark-blue);">Outbound NHS MESH Control Metadata (<code>.ctl</code>)</strong>
+                    <span class="badge badge-neutral">Workflow: {{ selected.mesh_workflow_id }}</span>
+                  </div>
+                  <pre class="code-viewer" style="max-height:190px;">{{ mesh_headers_str }}</pre>
+                </div>
+                <div>
+                  <div class="tab-toolbar">
+                    <strong style="font-size:13px;color:var(--nhs-dark-blue);">
+                      Inbound Genomics Core Broker Response Bundle (<code>MessageHeader.response</code> + <code>OperationOutcome</code>)
+                    </strong>
+                    {% if selected.ugr_diagnostic_report_url %}
+                      <span class="badge badge-ok">NRL Pointer: {{ selected.nrl_pointer_id }}</span>
+                    {% else %}
+                      <span class="badge badge-err">Exception Returned to Lab MESH Inbox (Sec 8.4)</span>
+                    {% endif %}
+                  </div>
+                  <pre class="code-viewer" style="max-height:340px;">{{ broker_response_str }}</pre>
+                </div>
+              {% else %}
+                <div class="flash warning">
+                  Zero MESH messages sent — report was suppressed inside the Trust boundary under Open Decision 5.
+                </div>
+              {% endif %}
+
+            {% elif active_tab == "questions" %}
+              <div class="tab-toolbar">
+                <strong style="font-size:13.5px;color:var(--nhs-dark-blue);">
+                  Part A — External Technical &amp; Governance Questions for NHS England (Scott Watson &amp; Gail)
+                </strong>
+                {% if docx_available %}
+                  <a class="btn btn-secondary btn-sm" href="{% url 'download_questions_docx' %}">Download Word (.docx)</a>
+                {% endif %}
+              </div>
+              <table class="q-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Doc Ref</th>
+                    <th>Topic</th>
+                    <th>Question for NHS England</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="q-code">E1</td>
+                    <td>Sec 6.2 (Opt 3), Sec 6.3.1, OD3</td>
+                    <td><strong>FHIR Bundle over MESH vs Raw PDF + Sidecar</strong></td>
+                    <td>Section 6.3.1 assumes labs supply raw PDF + CSV/YAML sidecar. Can our lab agent send this single self-contained <strong>FHIR R4 Message Bundle</strong> (with Base64 <code>presentedForm</code>) over MESH to the Core Broker, avoiding throwaway CSV work and two-file pairing risks?</td>
+                  </tr>
+                  <tr>
+                    <td class="q-code">E2</td>
+                    <td>Sec 8.4, Risk R12/R13</td>
+                    <td><strong>MESH Exception Schema &amp; Workflow IDs</strong></td>
+                    <td>Will asynchronous validation/PDS failures returned to our MESH inbox use a FHIR <code>OperationOutcome</code> correlated via <code>MessageHeader.response.identifier</code> (as modelled in Tab 3), and what MESH Workflow IDs will be assigned?</td>
+                  </tr>
+                  <tr>
+                    <td class="q-code">E3</td>
+                    <td>Sec 2.5, Sec 6.1, OD13</td>
+                    <td><strong>Local Fetal ID &amp; Referrer ODS Fallback</strong></td>
+                    <td>Where referring maternity units omit a structured local Fetal ID on R21/TP416/TP260 requests, can we fall back to our GMS prenatal specimen/fetus reference scoped by our GMS ODS code?</td>
+                  </tr>
+                  <tr>
+                    <td class="q-code">E4</td>
+                    <td>Sec 7.4, OD5, Risk R6</td>
+                    <td><strong>PDS S-Flag vs Local Sensitivity Hold</strong></td>
+                    <td>Since SHIRE/OPM do not perform live Spine PDS checks at sign-off, will the Core Broker's mandatory PDS lookup automatically block PDS <code>S</code>-flagged patients nationally while the lab withholds locally known safeguarding cases?</td>
+                  </tr>
+                  <tr>
+                    <td class="q-code">E5</td>
+                    <td>Sec 6.1 vs 6.3, Risk R8</td>
+                    <td><strong>Preliminary Reports &amp; Supersession</strong></td>
+                    <td>Is sending <code>DiagnosticReport.status</code> (<code>preliminary</code> | <code>final</code> | <code>amended</code>) plus the prior lab report ID sufficient for Core Broker/UGR to manage supersession state automatically?</td>
+                  </tr>
+                  <tr>
+                    <td class="q-code">E6–E8</td>
+                    <td>Sec 6.1, Risk R15, OD14</td>
+                    <td><strong>Paternal NHS#, PDF Format &amp; Profile Freeze</strong></td>
+                    <td>Should optional Father's NHS# be omitted or carried in FHIR in Private Beta? Are there PDF/A constraints for NCRS rendering (Risk R15)? When will Simplifier profile URIs freeze (OD14)?</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <strong style="display:block;font-size:13.5px;color:var(--nhs-dark-blue);margin-bottom:8px;">
+                Part B — Internal Discovery Questions (SHIRE vs OPM / Gaz &amp; Trust IT)
+              </strong>
+              <table class="q-table" style="margin-bottom:0;">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Area</th>
+                    <th>Internal Scoping Question</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="q-code">I1</td>
+                    <td><strong>SHIRE vs OPM Mapping</strong></td>
+                    <td>Which system cleanly holds all 8 Section 6.1 fields (Mother NHS#, Referrer Clinician + ODS, Local Fetal ID, Test Code, Effective Date, Amendment Flag), or should the agent combine OPM's PDF with a SHIRE lookup?</td>
+                  </tr>
+                  <tr>
+                    <td class="q-code">I2</td>
+                    <td><strong>Sign-Off Trigger</strong></td>
+                    <td>What exact status transition in SHIRE or OPM guarantees clinical sign-off so draft reports are never picked up?</td>
+                  </tr>
+                  <tr>
+                    <td class="q-code">I3–I5</td>
+                    <td><strong>OD5 Flag, NHS# Quality &amp; MESH</strong></td>
+                    <td>How are restricted/safeguarding cases flagged in SHIRE/OPM? How are unverified antenatal NHS numbers handled? Does Trust IT already operate a bidirectional MESH endpoint we can add a FASGC mailbox to?</td>
+                  </tr>
+                </tbody>
+              </table>
+            {% endif %}
+          </div>
+        {% endif %}
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const NEXT_SEQ = "{{ next_seq }}";
+    const LATEST_ACCEPTED = "{{ latest_accepted_id }}";
+
+    function toggleReplacesField() {
+      const statusEl = document.getElementById("id-report-status");
+      const wrap = document.getElementById("replaces-field-wrap");
+      wrap.style.display = statusEl.value === "amended" ? "block" : "none";
+    }
+
+    function toggleSensitivityReason() {
+      const chk = document.getElementById("id-sensitive-withhold");
+      const wrap = document.getElementById("sensitivity-reason-wrap");
+      wrap.style.display = chk.checked ? "block" : "none";
+    }
+
+    function applyPreset(kind) {
+      const src = document.getElementById("id-source-system");
+      const code = document.getElementById("id-test-code");
+      const repId = document.getElementById("id-lab-report-id");
+      const status = document.getElementById("id-report-status");
+      const replaces = document.getElementById("id-replaces-report");
+      const motherNhs = document.getElementById("id-mother-nhs");
+      const fatherNhs = document.getElementById("id-father-nhs");
+      const fetalId = document.getElementById("id-fetal-id");
+      const ods = document.getElementById("id-requesting-ods");
+      const sensChk = document.getElementById("id-sensitive-withhold");
+      const sensReason = document.getElementById("id-sensitivity-reason");
+
+      sensChk.checked = false;
+      sensReason.value = "";
+      replaces.value = "";
+
+      if (kind === "r21_final") {
+        src.value = "SHIRE";
+        code.value = "R21";
+        repId.value = "BWC-SHIRE-R21-2026-00" + NEXT_SEQ;
+        status.value = "final";
+        motherNhs.value = "9434765919";
+        fatherNhs.value = "9434765870";
+        fetalId.value = "RRK-FMU-2026-0" + NEXT_SEQ;
+        ods.value = "RRK";
+      } else if (kind === "amended") {
+        src.value = "OPM";
+        code.value = "TP416";
+        repId.value = "BWC-OPM-TP416-2026-00" + NEXT_SEQ + "-AMD1";
+        status.value = "amended";
+        replaces.value = LATEST_ACCEPTED;
+        motherNhs.value = "9434765919";
+        fatherNhs.value = "9434765870";
+        fetalId.value = "RRK-FMU-2026-0104";
+        ods.value = "RRK";
+      } else if (kind === "sensitive") {
+        src.value = "OPM";
+        code.value = "TP416";
+        repId.value = "BWC-OPM-TP416-2026-00" + NEXT_SEQ;
+        status.value = "final";
+        motherNhs.value = "9434765870";
+        fatherNhs.value = "";
+        fetalId.value = "RQ3-FMU-2026-0" + NEXT_SEQ;
+        ods.value = "RQ3";
+        sensChk.checked = true;
+        sensReason.value = "Safeguarding / restricted antenatal case flagged in OPM — withhold from UGR (OD5).";
+      } else if (kind === "pds_err") {
+        src.value = "SHIRE";
+        code.value = "R21";
+        repId.value = "BWC-SHIRE-R21-2026-00" + NEXT_SEQ;
+        status.value = "final";
+        motherNhs.value = "9990000000";
+        fatherNhs.value = "";
+        fetalId.value = "RRK-FMU-2026-0" + NEXT_SEQ;
+        ods.value = "RRK";
+      }
+
+      toggleReplacesField();
+      toggleSensitivityReason();
+    }
+
+    function copyFhirPreview() {
+      const pre = document.getElementById("fhir-json-pre");
+      const btn = document.getElementById("copy-fhir-btn");
+      if (!pre) return;
+      navigator.clipboard.writeText(pre.innerText).then(() => {
+        const orig = btn.innerText;
+        btn.innerText = "Copied!";
+        setTimeout(() => { btn.innerText = orig; }, 1400);
+      });
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+django>=5.1,<6.0
+djangorestframework>=3.15
+python-docx>=1.1
+reportlab>=4.2
+fhir.resources>=8.0
+pytest>=8.0
+pytest-django>=4.8
